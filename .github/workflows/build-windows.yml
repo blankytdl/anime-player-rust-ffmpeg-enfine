@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'animeplayer-rs.zip'
+      - 'animeplayer-rs (1).zip'
       - '.github/workflows/build-windows.yml'
   workflow_dispatch:
 
@@ -22,10 +22,10 @@ jobs:
       - name: Check source archive
         shell: pwsh
         run: |
-          if (!(Test-Path 'animeplayer-rs.zip')) {
-            throw 'animeplayer-rs.zip is missing from the repository root. Upload the source ZIP and push it to main.'
+          if (!(Test-Path 'animeplayer-rs (1).zip')) {
+            throw 'animeplayer-rs (1).zip is missing from the repository root. Upload the source ZIP and push it to main.'
           }
-          Expand-Archive -LiteralPath 'animeplayer-rs.zip' -DestinationPath $PWD -Force
+          Expand-Archive -LiteralPath 'animeplayer-rs (1).zip' -DestinationPath $PWD -Force
           if (!(Test-Path 'animeplayer-rs/Cargo.toml')) {
             throw 'Expected animeplayer-rs/Cargo.toml inside the source archive.'
           }
