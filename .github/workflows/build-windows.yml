@@ -1,0 +1,84 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'animeplayer-rs.zip'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows x64 release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check source archive
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'animeplayer-rs.zip')) {
+            throw 'animeplayer-rs.zip is missing from the repository root. Upload the source ZIP and push it to main.'
+          }
+          Expand-Archive -LiteralPath 'animeplayer-rs.zip' -DestinationPath $PWD -Force
+          if (!(Test-Path 'animeplayer-rs/Cargo.toml')) {
+            throw 'Expected animeplayer-rs/Cargo.toml inside the source archive.'
+          }
+
+      - name: Install stable Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Run Rust tests
+        working-directory: animeplayer-rs
+        run: cargo test --locked
+
+      - name: Build Rust player and settings app
+        working-directory: animeplayer-rs
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Publish AnimeLibrary WPF app
+        shell: pwsh
+        run: |
+          dotnet publish 'animeplayer-rs/AnimeLibrary/AnimeLibrary.csproj' `
+            --configuration Release `
+            --runtime win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:EnableCompressionInSingleFile=true `
+            --output 'artifacts/AnimeLibrary'
+
+      - name: Assemble release package
+        shell: pwsh
+        run: |
+          $stage = 'artifacts/AnimePlayer-Windows-x64'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'animeplayer-rs/target/x86_64-pc-windows-msvc/release/animeplayer.exe' $stage
+          Copy-Item 'animeplayer-rs/target/x86_64-pc-windows-msvc/release/animesettings.exe' $stage
+          Copy-Item 'artifacts/AnimeLibrary/*' $stage -Recurse -Force
+          Copy-Item 'animeplayer-rs/README.txt' $stage
+          @'
+          Runtime note: animeplayer.exe loads libmpv-2.dll dynamically. Place a compatible libmpv-2.dll next to animeplayer.exe before launching the player.
+          '@ | Set-Content -Encoding UTF8 (Join-Path $stage 'BUILD-INFO.txt')
+          Compress-Archive -Path "$stage/*" -DestinationPath 'artifacts/animeplayer-windows-x64.zip' -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: animeplayer-windows-x64
+          path: |
+            artifacts/animeplayer-windows-x64.zip
+            artifacts/AnimePlayer-Windows-x64/
+          if-no-files-found: error
+          retention-days: 14
