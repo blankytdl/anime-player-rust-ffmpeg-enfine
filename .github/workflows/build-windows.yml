@@ -210,12 +210,13 @@ jobs:
           foreach ($f in @('animeplayer.exe', 'animesettings.exe', 'AnimeLibrary.exe', 'ap-thumbd.exe', 'libmpv-2.dll', 'mpv.exe', 'ffmpeg.exe', 'ffprobe.exe', 'portable_config/scripts/thumbfast.lua', 'portable_config/script-opts/thumbfast.conf')) {
             if (!(Test-Path (Join-Path $stage $f))) { throw "Missing $f in the release package." }
           }
-          & "$stage/ffmpeg.exe" -hide_banner -version | Select-Object -First 1
-          if ($LASTEXITCODE -ne 0) { throw 'Bundled ffmpeg.exe failed to start.' }
+          $ffmpegVersion = & "$stage/ffmpeg.exe" -hide_banner -version
+          if ($LASTEXITCODE -ne 0) { throw "Bundled ffmpeg.exe failed to start (exit code $LASTEXITCODE)." }
+          Write-Host ($ffmpegVersion | Select-Object -First 1)
           $exports = & dumpbin /exports "$stage/libmpv-2.dll" | Select-String -Pattern '\bmpv_create\b'
           if (!$exports) { throw 'libmpv-2.dll does not export mpv_create.' }
-          & "$stage/ap-thumbd.exe" 2>$null
-          if ($LASTEXITCODE -ne 2) { throw "Bundled ap-thumbd.exe failed to start (exit code $LASTEXITCODE)." }
+          $thumbdProcess = Start-Process -FilePath "$stage/ap-thumbd.exe" -Wait -PassThru -WindowStyle Hidden
+          if ($thumbdProcess.ExitCode -ne 2) { throw "Bundled ap-thumbd.exe failed to start (exit code $($thumbdProcess.ExitCode))." }
           Write-Host 'Packaged runtime verification passed.'
 
       - name: Write build info and create ZIP
