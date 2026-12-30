@@ -4,45 +4,113 @@ on:
   push:
     branches: [main]
     paths:
-      - 'animeplayer-rs (1).zip'
+      - 'animeplayer-source.zip'
       - '.github/workflows/build-windows.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+  # Pinned mpv/libmpv runtime (zhongfly/mpv-winbuild).
+  MPV_RELEASE_TAG: '2026-12-30-26d96d4092'
+  MPV_DEV_ASSET: 'mpv-dev-x86_64-20261230-git-26d96d4092.7z'
+  MPV_ASSET: 'mpv-x86_64-20261230-git-26d96d4092.7z'
+  # FFmpeg 8.1 shared build (BtbN / FFmpeg-Builds): headers + import libs for ap-thumbd and runtime exe/DLLs.
+  FFMPEG_SHARED_URL: 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip'
+
 jobs:
   build-windows:
     name: Windows x64 release
     runs-on: windows-latest
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check source archive
+      - name: Extract source archive
         shell: pwsh
         run: |
-          if (!(Test-Path 'animeplayer-rs (1).zip')) {
-            throw 'animeplayer-rs (1).zip is missing from the repository root. Upload the source ZIP and push it to main.'
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path 'animeplayer-source.zip')) {
+            throw 'animeplayer-source.zip is missing from the repository root. Upload the source ZIP and push it to main.'
           }
-          Expand-Archive -LiteralPath 'animeplayer-rs (1).zip' -DestinationPath $PWD -Force
-          if (!(Test-Path 'animeplayer-rs/Cargo.toml')) {
-            throw 'Expected animeplayer-rs/Cargo.toml inside the source archive.'
+          Expand-Archive -LiteralPath 'animeplayer-source.zip' -DestinationPath $PWD -Force
+          foreach ($required in @(
+            'animeplayer-rs/Cargo.toml',
+            'animeplayer-rs/Cargo.lock',
+            'animeplayer-rs/AnimeLibrary/AnimeLibrary.csproj',
+            'thumbnails/ap-thumbd/Cargo.toml',
+            'thumbnails/thumbfast.lua',
+            'fetch-vapoursynth.ps1'
+          )) {
+            if (!(Test-Path $required)) { throw "Expected $required inside the source archive." }
           }
+
+      - name: Set up MSVC developer environment (link.exe, rc.exe, Windows SDK)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Install stable Rust (MSVC)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            animeplayer-rs -> target
+            thumbnails/ap-thumbd -> target
+
       - name: Install .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
 
+      - name: Ensure LLVM / libclang (bindgen for rsmpeg)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $llvm = 'C:\Program Files\LLVM\bin'
+          if (!(Test-Path (Join-Path $llvm 'libclang.dll'))) {
+            Write-Host 'LLVM not found on the runner image, installing with Chocolatey...'
+            choco install llvm --no-progress -y
+          }
+          if (!(Test-Path (Join-Path $llvm 'libclang.dll'))) { throw 'libclang.dll not found after installing LLVM.' }
+          "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Download FFmpeg 8.1 shared build (headers, import libs, runtime)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force -Path 'deps' | Out-Null
+          Invoke-WebRequest -Uri $env:FFMPEG_SHARED_URL -OutFile 'deps/ffmpeg-shared.zip'
+          Expand-Archive -LiteralPath 'deps/ffmpeg-shared.zip' -DestinationPath 'deps/ffmpeg-extract' -Force
+          $inner = Get-ChildItem 'deps/ffmpeg-extract' -Directory | Select-Object -First 1
+          if (!$inner) { throw 'FFmpeg archive layout was not recognised.' }
+          Move-Item $inner.FullName 'deps/ffmpeg'
+          foreach ($required in @('include/libavcodec/avcodec.h', 'lib/avcodec.lib', 'bin/ffmpeg.exe')) {
+            if (!(Test-Path (Join-Path 'deps/ffmpeg' $required))) { throw "Missing $required in the FFmpeg build." }
+          }
+
+      - name: Build ap-thumbd thumbnail helper (Rsmedia / rsmpeg)
+        working-directory: thumbnails/ap-thumbd
+        shell: pwsh
+        env:
+          FFMPEG_INCLUDE_DIR: ${{ github.workspace }}\deps\ffmpeg\include
+          FFMPEG_LIBS_DIR: ${{ github.workspace }}\deps\ffmpeg\lib
+          FFMPEG_LINK_MODE: dynamic
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
       - name: Run Rust tests
         working-directory: animeplayer-rs
-        run: cargo test --locked
+        run: cargo test --locked --target x86_64-pc-windows-msvc
 
       - name: Build Rust player and settings app
         working-directory: animeplayer-rs
@@ -51,6 +119,7 @@ jobs:
       - name: Publish AnimeLibrary WPF app
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           dotnet publish 'animeplayer-rs/AnimeLibrary/AnimeLibrary.csproj' `
             --configuration Release `
             --runtime win-x64 `
@@ -59,18 +128,114 @@ jobs:
             -p:EnableCompressionInSingleFile=true `
             --output 'artifacts/AnimeLibrary'
 
+      - name: Download mpv runtime (libmpv-2.dll and mpv.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $base = "https://github.com/zhongfly/mpv-winbuild/releases/download/$env:MPV_RELEASE_TAG"
+          Invoke-WebRequest -Uri "$base/$env:MPV_DEV_ASSET" -OutFile 'deps/mpv-dev.7z'
+          Invoke-WebRequest -Uri "$base/$env:MPV_ASSET" -OutFile 'deps/mpv.7z'
+          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+          if (!(Test-Path $sevenZip)) { $sevenZip = (Get-Command 7z).Source }
+          & $sevenZip x 'deps/mpv-dev.7z' '-odeps/mpv-dev' -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract mpv-dev archive.' }
+          & $sevenZip x 'deps/mpv.7z' '-odeps/mpv' -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract mpv archive.' }
+
       - name: Assemble release package
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $stage = 'artifacts/AnimePlayer-Windows-x64'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item 'animeplayer-rs/target/x86_64-pc-windows-msvc/release/animeplayer.exe' $stage
-          Copy-Item 'animeplayer-rs/target/x86_64-pc-windows-msvc/release/animesettings.exe' $stage
+
+          # Rust player, settings app and .NET anime library
+          $target = 'animeplayer-rs/target/x86_64-pc-windows-msvc/release'
+          Copy-Item "$target/animeplayer.exe" $stage
+          Copy-Item "$target/animesettings.exe" $stage
           Copy-Item 'artifacts/AnimeLibrary/*' $stage -Recurse -Force
-          Copy-Item 'animeplayer-rs/README.txt' $stage
-          @'
-          Runtime note: animeplayer.exe loads libmpv-2.dll dynamically. Place a compatible libmpv-2.dll next to animeplayer.exe before launching the player.
-          '@ | Set-Content -Encoding UTF8 (Join-Path $stage 'BUILD-INFO.txt')
+
+          # libmpv-2.dll (loaded by animeplayer.exe) and standalone mpv.exe (thumbfast)
+          $libmpv = Get-ChildItem 'deps/mpv-dev' -Recurse -Filter 'libmpv-2.dll' | Select-Object -First 1
+          if (!$libmpv) { throw 'libmpv-2.dll was not found in the mpv-dev archive.' }
+          Copy-Item $libmpv.FullName $stage
+          $mpvExe = Get-ChildItem 'deps/mpv' -Recurse -Filter 'mpv.exe' | Select-Object -First 1
+          if (!$mpvExe) { throw 'mpv.exe was not found in the mpv archive.' }
+          Copy-Item $mpvExe.FullName $stage
+
+          # FFmpeg CLI and its shared libraries: subtitle sync, automatic subtitle timeline, thumbnails, ap-thumbd
+          Copy-Item 'deps/ffmpeg/bin/ffmpeg.exe', 'deps/ffmpeg/bin/ffprobe.exe' $stage
+          Copy-Item 'deps/ffmpeg/bin/*.dll' $stage
+
+          # Optional Rsmedia thumbnail helper (shares the FFmpeg DLLs above)
+          $thumbd = 'thumbnails/ap-thumbd/target/x86_64-pc-windows-msvc/release/ap-thumbd.exe'
+          if (!(Test-Path $thumbd)) { throw 'ap-thumbd.exe was not built.' }
+          Copy-Item $thumbd $stage
+
+          # MSVC runtime DLLs so the package runs on machines without the VC++ redistributable
+          $crtRoots = @()
+          if ($env:VCToolsRedistDir) { $crtRoots += (Join-Path $env:VCToolsRedistDir 'x64') }
+          $crtRoots += 'C:\Program Files\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64'
+          $crtDirs = $crtRoots | ForEach-Object { Get-ChildItem $_ -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue } | Sort-Object FullName -Descending
+          if ($crtDirs) {
+            $crtDir = $crtDirs | Select-Object -First 1
+            Copy-Item (Join-Path $crtDir.FullName '*.dll') $stage -Force
+            Write-Host "Bundled MSVC runtime from $($crtDir.FullName)"
+          } else {
+            Write-Warning 'MSVC runtime redistributable DLLs not found; skipping.'
+          }
+
+          # Portable mpv config with the updated thumbfast script and its options
+          New-Item -ItemType Directory -Force -Path "$stage/portable_config/scripts", "$stage/portable_config/script-opts" | Out-Null
+          Copy-Item 'thumbnails/thumbfast.lua' "$stage/portable_config/scripts/thumbfast.lua"
+          Copy-Item 'thumbnails/thumbfast.conf' "$stage/portable_config/script-opts/thumbfast.conf"
+
+          # License files shipped with the source archive
+          if (Test-Path 'libmpv-build/licenses') {
+            New-Item -ItemType Directory -Force -Path "$stage/licenses" | Out-Null
+            Copy-Item 'libmpv-build/licenses/*' "$stage/licenses"
+            Copy-Item 'libmpv-build/FFmpeg-LICENSE.txt', 'libmpv-build/mpv-LICENSE.GPL' "$stage/licenses"
+          }
+
+      - name: Fetch portable VapourSynth
+        shell: pwsh
+        run: ./fetch-vapoursynth.ps1 -PlayerFolder (Join-Path $PWD 'artifacts/AnimePlayer-Windows-x64')
+
+      - name: Verify packaged runtime files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'artifacts/AnimePlayer-Windows-x64'
+          foreach ($f in @('animeplayer.exe', 'animesettings.exe', 'AnimeLibrary.exe', 'ap-thumbd.exe', 'libmpv-2.dll', 'mpv.exe', 'ffmpeg.exe', 'ffprobe.exe', 'portable_config/scripts/thumbfast.lua', 'portable_config/script-opts/thumbfast.conf')) {
+            if (!(Test-Path (Join-Path $stage $f))) { throw "Missing $f in the release package." }
+          }
+          & "$stage/ffmpeg.exe" -hide_banner -version | Select-Object -First 1
+          if ($LASTEXITCODE -ne 0) { throw 'Bundled ffmpeg.exe failed to start.' }
+          $exports = & dumpbin /exports "$stage/libmpv-2.dll" | Select-String -Pattern '\bmpv_create\b'
+          if (!$exports) { throw 'libmpv-2.dll does not export mpv_create.' }
+          & "$stage/ap-thumbd.exe" 2>$null
+          if ($LASTEXITCODE -ne 2) { throw "Bundled ap-thumbd.exe failed to start (exit code $LASTEXITCODE)." }
+          Write-Host 'Packaged runtime verification passed.'
+
+      - name: Write build info and create ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'artifacts/AnimePlayer-Windows-x64'
+          @"
+          AnimePlayer Windows x64 portable build
+
+          Bundled runtime dependencies (next to animeplayer.exe):
+            libmpv-2.dll       mpv playback engine loaded by animeplayer.exe (zhongfly/mpv-winbuild $env:MPV_RELEASE_TAG)
+            mpv.exe            standalone mpv used by thumbfast.lua for seek-bar previews
+            ffmpeg.exe / ffprobe.exe + shared DLLs   subtitle sync, automatic timeline, thumbfast previews, ap-thumbd
+            ap-thumbd.exe      optional Rsmedia thumbnail helper (set backend=rsmedia in portable_config/script-opts/thumbfast.conf)
+            animesettings.exe  settings and key-bindings editor
+            AnimeLibrary.exe   WPF anime library (.NET 10, self-contained)
+            portable_config/   mpv config folder with scripts/thumbfast.lua and script-opts/thumbfast.conf
+            vapoursynth-portable/  optional Python + VapourSynth runtime for VapourSynth filters
+          "@ | Set-Content -Encoding UTF8 (Join-Path $stage 'BUILD-INFO.txt')
           Compress-Archive -Path "$stage/*" -DestinationPath 'artifacts/animeplayer-windows-x64.zip' -Force
 
       - name: Upload Windows build artifact
